@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (warnings are errors)
+        run: make EXTRA_CFLAGS=-Werror
+
+      - name: Check exported symbol and run fake-proxy tests
+        run: make check EXTRA_CFLAGS=-Werror
+
+      - name: Run tests under AddressSanitizer
+        run: make check-asan

@@ -2,3 +2,4 @@
 build/toralizer.so
 *.bak
 obj/
+__pycache__/

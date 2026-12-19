@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  /* RTLD_NEXT on older glibc */
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +16,10 @@
 #define TOR_PROXY_IP   "127.0.0.1"
 #define TOR_PROXY_PORT 9050
 
-// Minimal buffer sizes for the SOCKS5 handshake.
-#define SOCKS5_BUFSZ   256
+// Buffer size for the SOCKS5 handshake. The largest message we read is a
+// CONNECT reply carrying a domain name: VER, REP, RSV, ATYP (4) + length
+// byte (1) + up to 255 bytes of name + port (2) = 262 bytes.
+#define SOCKS5_BUFSZ   262
 
 // Real connect() pointer, resolved via dlsym.
 static int (*real_connect)(int, const struct sockaddr*, socklen_t) = NULL;
@@ -27,9 +33,9 @@ static ssize_t full_send(int fd, const void *buf, size_t len) {
         if (rc < 0) {
             return -1;
         }
-        total += rc;
+        total += (size_t)rc;
     }
-    return total;
+    return (ssize_t)total;
 }
 
 // Helper: recv() exactly len bytes or error.
@@ -42,9 +48,9 @@ static ssize_t full_recv(int fd, void *buf, size_t len) {
         if (rc <= 0) {
             return -1;
         }
-        total += rc;
+        total += (size_t)rc;
     }
-    return total;
+    return (ssize_t)total;
 }
 
 /**
@@ -85,7 +91,7 @@ static int socks5_handshake(int proxy_fd, const struct sockaddr *target_addr)
     buf[1] = 0x01;  // cmd = CONNECT
     buf[2] = 0x00;  // reserved
 
-    int req_len = 0;  // how many bytes to send total
+    size_t req_len = 0;  // how many bytes to send total
 
     if (target_addr->sa_family == AF_INET) {
         const struct sockaddr_in *addr4 = (const struct sockaddr_in *)target_addr;
@@ -130,7 +136,7 @@ static int socks5_handshake(int proxy_fd, const struct sockaddr *target_addr)
     // 6) Now we must read the remainder of the reply (BND.ADDR + BND.PORT).
     // The length depends on ATYP:
     int atyp = buf[3];
-    int to_read = 0;
+    size_t to_read = 0;
     switch (atyp) {
         case 0x01: // IPv4 => 4 bytes + 2 port
             to_read = 4 + 2;
@@ -143,11 +149,15 @@ static int socks5_handshake(int proxy_fd, const struct sockaddr *target_addr)
                 perror("recv(domain-len)");
                 return -1;
             }
-            to_read = buf[0] + 2;  // domain length + 2 for port
+            to_read = (size_t)buf[0] + 2;  // domain length (max 255) + 2 for port
             break;
         default:
             fprintf(stderr, "SOCKS5: unknown ATYP=0x%02x in reply\n", atyp);
             return -1;
+    }
+    if (to_read > sizeof(buf)) {
+        fprintf(stderr, "SOCKS5: reply too long (%zu bytes)\n", to_read);
+        return -1;
     }
     if (to_read > 0) {
         if (full_recv(proxy_fd, buf, to_read) < 0) {
@@ -166,15 +176,25 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
 {
     // Resolve the real connect() once
     if (!real_connect) {
-        real_connect = dlsym(RTLD_NEXT, "connect");
+        real_connect = (int (*)(int, const struct sockaddr *, socklen_t))
+                       dlsym(RTLD_NEXT, "connect");
         if (!real_connect) {
             fprintf(stderr, "Error resolving real connect(): %s\n", dlerror());
             exit(1);
         }
     }
 
-    // Only handle IPv4 or IPv6
+    // Only handle IPv4 or IPv6. A NULL or truncated address is passed straight
+    // to the real connect(), which reports EFAULT/EINVAL to the caller instead
+    // of us reading past the end of the caller's buffer.
+    if (addr == NULL || addrlen < sizeof(sa_family_t)) {
+        return real_connect(sockfd, addr, addrlen);
+    }
     if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6) {
+        return real_connect(sockfd, addr, addrlen);
+    }
+    if ((addr->sa_family == AF_INET && addrlen < sizeof(struct sockaddr_in)) ||
+        (addr->sa_family == AF_INET6 && addrlen < sizeof(struct sockaddr_in6))) {
         return real_connect(sockfd, addr, addrlen);
     }
 
